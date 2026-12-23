@@ -1,6 +1,6 @@
-cmd_insert#:#Insert Training Dashboard
+cmd_insert#:#Insert Catalogue
 content_plugin_version#:#Content last edited with version
-edit_input_field#:#Edit Training Dashboard
+edit_input_field#:#Edit Catalogue
 learn_more#:#Learn more
 completed#:#Ended
 time_spent#:#Time spent
@@ -10,3 +10,7 @@ minutes#:#minutes
 continue#:#In progress
 start#:#Start
 not_started_yet#:#Not started yet
+title#:#Title
+description#:#Description
+role#:#Role
+course#:#Course

@@ -24,13 +24,15 @@
  */
 class ilCataloguePluginGUI extends ilPageComponentPluginGUI
 {
-    protected /* ilLanguage */ $lng;
+    // number of course selectors in the form (properties course_id_0 to course_id_4)
+    protected const COURSE_SLOTS = 5;
+
+    protected ilLanguage $lng;
     protected ilCtrl $ctrl;
     protected ilGlobalTemplateInterface $tpl;
     protected ilTree $tree;
-    protected ilObjectService $object;
     protected ilObjUser $user;
-    protected dciCourse $dciCourse;
+    protected ilDBInterface $db;
 
     public function __construct()
     {
@@ -42,12 +44,8 @@ class ilCataloguePluginGUI extends ilPageComponentPluginGUI
         $this->ctrl = $DIC->ctrl();
         $this->tpl = $DIC['tpl'];
         $this->tree = $DIC->repositoryTree();
-        $this->object = $DIC->object();
-        $this->user = $DIC['ilUser'];
-
-        $this->dciCourse = new dciCourse();
-
-        //require_once('./Services/Calendar/classes/class.ilDateTime.php');
+        $this->user = $DIC->user();
+        $this->db = $DIC->database();
     }
 
     /**
@@ -61,11 +59,29 @@ class ilCataloguePluginGUI extends ilPageComponentPluginGUI
             default:
                 // perform valid commands
                 $cmd = $this->ctrl->getCmd();
-                if (in_array($cmd, array("create", "save", "edit", "update", "cancel"))) {
+                if (in_array($cmd, array("create", "create_plug", "save", "edit", "update", "cancel"))) {
+                    // writing commands: POST form submission only, whose CSRF token has been checked by ilCtrl
+                    if (in_array($cmd, array("create", "create_plug", "save", "update")) && !$this->isTokenCheckedPost()) {
+                        $cmd = in_array($cmd, array("create", "create_plug")) ? "insert" : "edit";
+                    }
                     $this->$cmd();
                 }
                 break;
         }
+    }
+
+    /**
+     * True for a POST sent to an ilCtrl form action (getFormAction(): cmd=post + rtoken).
+     * ilCtrl only returns a command for cmd=post once the rtoken has been verified,
+     * so a GET link or a POST without "cmd=post" never reaches a writing command.
+     */
+    protected function isTokenCheckedPost(): bool
+    {
+        global $DIC;
+        $request = $DIC->http()->request();
+        $query = $request->getQueryParams();
+
+        return $request->getMethod() === 'POST' && ($query['cmd'] ?? '') === 'post';
     }
 
     /**
@@ -109,58 +125,59 @@ class ilCataloguePluginGUI extends ilPageComponentPluginGUI
         $this->tpl->setContent($form->getHTML());
     }
 
-
-    protected function getRoles()
+    /**
+     * Assignable roles (global and local), local roles of deleted objects excluded
+     * @return array<int, string> title by role obj_id
+     */
+    protected function getRoles(): array
     {
         global $DIC;
-        $rbacreview = $DIC['rbacreview'];
-        $ilUser = $DIC['ilUser'];
-        
-        include_once './Services/AccessControl/classes/class.ilObjRole.php';
-        
-        $type = ilRbacReview::FILTER_ALL;
-        $filter = '';
+        $rbacreview = $DIC->rbac()->review();
 
-        $role_list = $rbacreview->getRolesByFilter($type, 0, '');
-        
+        // ILIAS 11: getRolesByFilter() returns a generator
+        $role_list = iterator_to_array($rbacreview->getRolesByFilter(ilRbacReview::FILTER_ALL, 0, ''), false);
+
+        $parents = array_values(array_unique(array_filter(array_map(fn($role) => (int) $role['parent'], $role_list))));
+        $this->tree->preloadDeleted($parents);
+
         $rows = [];
-        foreach ((array) $role_list as $role) {
+        foreach ($role_list as $role) {
             if (
                 $role['parent'] and
                     (
-                        $GLOBALS['DIC']['tree']->isDeleted($role['parent']) or
-                        !$GLOBALS['DIC']['tree']->isInTree($role['parent'])
+                        $this->tree->isDeleted((int) $role['parent']) or
+                        !$this->tree->isInTree((int) $role['parent'])
                     )
             ) {
                 continue;
             }
 
-            $title = ilObjRole::_getTranslation($role['title']);
-            $rows[$role['obj_id']] = $title;
+            $rows[(int) $role['obj_id']] = ilObjRole::_getTranslation($role['title']);
         }
+        asort($rows, SORT_NATURAL | SORT_FLAG_CASE);
 
         return $rows;
     }
 
-
-    public static function getCourses(): array {
+    /**
+     * Courses still in the repository, in one query (instead of one object instance per course)
+     * @return array<int, string> title by course obj_id
+     */
+    public static function getCourses(): array
+    {
         global $DIC;
         $db = $DIC->database();
 
-        $query = "SELECT obj_id FROM crs_settings";
+        $query = "SELECT o.obj_id, o.title FROM object_data o WHERE o.type = 'crs' AND EXISTS ("
+            . "SELECT 1 FROM object_reference r WHERE r.obj_id = o.obj_id AND r.deleted IS NULL) ORDER BY o.title";
         $res = $db->query($query);
         $courses = [];
-        while ($entry = $res->fetch(ilDBConstants::FETCHMODE_OBJECT)) {
-            $course_id = $entry->obj_id;
-            $obj = ilObjectFactory::getInstanceByObjId($course_id);
-            $course_title = $obj->getTitle();
-            $courses[$course_id] = $course_title;
+        while ($row = $db->fetchAssoc($res)) {
+            $courses[(int) $row['obj_id']] = (string) $row['title'];
         }
 
         return $courses;
     }
-
-
 
     /**
      * Init editing form
@@ -169,64 +186,52 @@ class ilCataloguePluginGUI extends ilPageComponentPluginGUI
     {
         $form = new ilPropertyFormGUI();
 
-
         // title
-        $input_title = new ilTextInputGUI($this->lng->txt("title"), 'title');
+        $input_title = new ilTextInputGUI($this->plugin->txt("title"), 'title');
         $input_title->setMaxLength(255);
         $input_title->setSize(40);
         $input_title->setRequired(false);
         $form->addItem($input_title);
 
         // description
-        $input_description = new ilTextInputGUI($this->lng->txt("description"), 'description');
+        $input_description = new ilTextInputGUI($this->plugin->txt("description"), 'description');
         $input_description->setMaxLength(255);
         $input_description->setSize(40);
         $input_description->setRequired(false);
         $form->addItem($input_description);
 
-        
-        $role = unserialize($prop['description']);
-        if (!$role) {
-            $role = [
-                "role_id" => [],
-                "course_id" => [0, 0, 0, 0, 0],
-            ];
-        }
-        
         $available_courses = self::getCourses();
-        $available_roles = self::getRoles();
-        
+        $available_roles = $this->getRoles();
+
         // role
-        $select_role_id = new ilSelectInputGUI($this->plugin->txt("Role"), $class);
-        $select_role_id->setPostVar("role_id");
+        $select_role_id = new ilSelectInputGUI($this->plugin->txt("role"), "role_id");
         $select_role_id->setOptions([""] + $available_roles);
         $select_role_id->setRequired(false);
         $form->addItem($select_role_id);
 
         // courses
         $select_course = [];
-        foreach($role['course_id'] as $i => $course_id) {
-            $select_course[$i] = new ilSelectInputGUI($this->plugin->txt("Course") . ' ' . ($i+1), $class);
-            $select_course[$i]->setPostVar("course_id_" . $i);
+        for ($i = 0; $i < self::COURSE_SLOTS; $i++) {
+            $select_course[$i] = new ilSelectInputGUI($this->plugin->txt("course") . ' ' . ($i + 1), "course_id_" . $i);
             $select_course[$i]->setOptions([""] + $available_courses);
             $select_course[$i]->setRequired(false);
             $form->addItem($select_course[$i]);
         }
-            
-            // save and cancel commands
+
+        // save and cancel commands
         if ($a_create) {
             $this->addCreationButton($form);
             $form->addCommandButton("cancel", $this->lng->txt("cancel"));
             $form->setTitle($this->plugin->getPluginName());
         } else {
             $prop = $this->getProperties();
-            $input_title->setValue($prop['title']);
-            $input_description->setValue($prop['description']);
 
-            $select_role_id->setValue($prop['role_id']);
+            $input_title->setValue($prop['title'] ?? "");
+            $input_description->setValue($prop['description'] ?? "");
+            $select_role_id->setValue($prop['role_id'] ?? "");
 
-            foreach($role['course_id'] as $i => $course_id) {
-                $select_course[$i]->setValue($prop['course_id_' . $i]);
+            for ($i = 0; $i < self::COURSE_SLOTS; $i++) {
+                $select_course[$i]->setValue($prop['course_id_' . $i] ?? "");
             }
 
             $form->addCommandButton("update", $this->lng->txt("save"));
@@ -245,12 +250,10 @@ class ilCataloguePluginGUI extends ilPageComponentPluginGUI
 
             $properties['title'] = $form->getInput('title');
             $properties['description'] = $form->getInput('description');
-            $properties['role_id'] = $form->getInput('role_id');
-            $properties['course_id_0'] = $form->getInput('course_id_0');
-            $properties['course_id_1'] = $form->getInput('course_id_1');
-            $properties['course_id_2'] = $form->getInput('course_id_2');
-            $properties['course_id_3'] = $form->getInput('course_id_3');
-            $properties['course_id_4'] = $form->getInput('course_id_4');
+            $properties['role_id'] = (string) (int) $form->getInput('role_id');
+            for ($i = 0; $i < self::COURSE_SLOTS; $i++) {
+                $properties['course_id_' . $i] = (string) (int) $form->getInput('course_id_' . $i);
+            }
 
             if ($a_create) {
                 return $this->createElement($properties);
@@ -270,149 +273,250 @@ class ilCataloguePluginGUI extends ilPageComponentPluginGUI
         $this->returnToParent();
     }
 
+    protected static function esc($value): string
+    {
+        return htmlspecialchars((string) $value, ENT_QUOTES, 'UTF-8');
+    }
+
     /**
      * Get HTML for element
      * @param string    page mode (edit, presentation, print, preview, offline)
      * @return string   html code
      */
-    public function getElementHTML( /* string */$a_mode, /* array */ $a_properties, /* string */ $a_plugin_version) /* : string */
+    public function getElementHTML(string $a_mode, array $a_properties, string $a_plugin_version): string
     {
         global $DIC;
-        $ctrl = $DIC->ctrl();
-        $db = $DIC->database();
-        
-        $title = !empty($a_properties['title']) ? $a_properties['title'] : "";
-        $description = !empty($a_properties['description']) ? $a_properties['description'] : "";
+
+        // only for the users of the chosen role; always displayed for admins and in the page editor
+        $user_roles = array_map('intval', $DIC->rbac()->review()->assignedRoles((int) $this->user->getId()));
+        $role_id = (int) ($a_properties['role_id'] ?? 0);
+        if ($a_mode !== 'edit' && !in_array(SYSTEM_ROLE_ID, $user_roles) && ($role_id === 0 || !in_array($role_id, $user_roles))) {
+            return "";
+        }
+
+        // already escaped by the page XSL: no double encoding (as in Card)
+        $title = htmlspecialchars((string) ($a_properties['title'] ?? ""), ENT_QUOTES, 'UTF-8', false);
+        $description = htmlspecialchars((string) ($a_properties['description'] ?? ""), ENT_QUOTES, 'UTF-8', false);
+
+        $courses = $this->getCatalogueCourses($a_properties);
 
         ob_start();
-
-        $rbacreview = $DIC['rbacreview'];
-        $user_id = $DIC['ilUser']->id;
-        $user_roles = $rbacreview->assignedRoles($user_id);
-
-        if (in_array($a_properties['role_id'], $user_roles) || in_array(2, $user_roles) /* always display for admins */) {
-            ?>
-            <div class="kalamun-catalogue">
-                <div class="kalamun-catalogue_body">
-                    <div class="kalamun-catalogue_title">
-                        <h2><?= $title; ?></h2>
-                        <?php
-                        if (!empty($description)) {?>
-                            <div class="kalamun-catalogue_description"><?= $description; ?></div>
-                        <?php }
+        ?>
+        <div class="kalamun-catalogue">
+            <div class="kalamun-catalogue_body">
+                <div class="kalamun-catalogue_title">
+                    <h2><?= $title; ?></h2>
+                    <?php
+                    if (!empty($description)) {?>
+                        <div class="kalamun-catalogue_description"><?= $description; ?></div>
+                    <?php }
+                    ?>
+                </div>
+                <div class="kalamun-catalogue_courses">
+                    <?php
+                    foreach ($courses as $course) {
+                        $course_title = static::esc($course['title']);
+                        $course_description = static::esc($course['description']);
+                        $permalink = static::esc($course['permalink']);
+                        $tile_image_path = static::esc($course['tile_image']);
+                        $typical_learning_time = $course['typical_learning_time'];
                         ?>
-                    </div>
-                    <div class="kalamun-catalogue_courses">
-                        <?php
-                        $courses = [];
-                        if (!empty($a_properties['course_id_0'])) $courses[] = $a_properties['course_id_0'];
-                        if (!empty($a_properties['course_id_1'])) $courses[] = $a_properties['course_id_1'];
-                        if (!empty($a_properties['course_id_2'])) $courses[] = $a_properties['course_id_2'];
-                        if (!empty($a_properties['course_id_3'])) $courses[] = $a_properties['course_id_3'];
-                        if (!empty($a_properties['course_id_4'])) $courses[] = $a_properties['course_id_4'];
-
-                        foreach ($courses as $obj_id) {
-                            if (intval($obj_id) == 0) continue;
-
-                            $obj = ilObjectFactory::getInstanceByObjId($obj_id);
-                            if (empty($obj) || $obj->getOfflineStatus()) {
-                                continue;
-                            }
-                            
-                            $mandatory_objects = $this->dciCourse->get_mandatory_objects($obj_id);
-                            $completed_objects_count = count(array_filter($mandatory_objects, fn($k) => $k['completed'] ));
-    
-                            $type = $obj->getType();
-                            $title = $obj->getTitle();
-                            $description = $obj->getDescription();
-                            $tile_image = $this->object->commonSettings()->tileImage()->getByObjId($obj_id);
-                            $ctrl->setParameterByClass("ilrepositorygui", "ref_id", $ref_id);
-                            $permalink = $ctrl->getLinkTargetByClass("ilrepositorygui", "view");
-    
-                            $course_tabs = dciSkin_tabs::getCourseTabs($ref_id);
-                            $mandatory_cards_count = 0;
-                            $completed_cards_count = 0;
-                            
-                            foreach ($course_tabs as $page) {
-                                $mandatory_cards_count += $page['cards_mandatory'];
-                                $completed_cards_count += $page['cards_completed'];
-                            }
-    
-                            foreach ($course_tabs as $page) {
-                                if (!$page['completed']) {
-                                    $permalink = $page['permalink'];
-                                    break;
-                                }
-                            }
-    
-                            /* progress statuses:
-                            0 = attempt
-                            1 = in progress;
-                            2 = completed;
-                            3 = failed;
-                            */
-                            $lp = ilLearningProgress::_getProgress($this->user->getId(), $obj_id);
-                            $lp_status = ilLPStatusCollection::_lookupStatus($obj_id, $this->user->getId());
-                            $lp_percent = ilLPStatusCollection::_lookupPercentage($obj_id, $this->user->getId());
-                            $lp_in_progress = !empty(ilLPStatusCollection::_lookupInProgressForObject($obj_id, [$this->user->getId()]));
-                            $lp_completed = ilLPStatusCollection::_hasUserCompleted($obj_id, $this->user->getId());
-                            $lp_failed = !empty(ilLPStatusCollection::_lookupFailedForObject($obj_id, [$this->user->getId()]));
-                            $lp_downloaded = $lp['visits'] > 0 && $type == "file";
-    
-                            $typical_learning_time = ilMDEducational::_getTypicalLearningTimeSeconds($obj_id);
-    
-                            ?>
-                            <div class="kalamun-catalogue_course" data-permalink="<?= $permalink; ?>">
-                                <div class="kalamun-catalogue_thumb">
-                                    <?= ($tile_image->exists() ? '<a href="' . $permalink . '" title="' . addslashes($title) . '"><img src="' . $tile_image->getFullPath() . '"></a>' : '<span class="empty-thumb"></span>'); ?>
+                        <div class="kalamun-catalogue_course" data-permalink="<?= $permalink; ?>">
+                            <div class="kalamun-catalogue_thumb">
+                                <?= ($tile_image_path !== '' ? '<a href="' . $permalink . '" title="' . $course_title . '"><img src="' . $tile_image_path . '" alt=""></a>' : '<span class="empty-thumb"></span>'); ?>
+                            </div>
+                            <div class="kalamun-catalogue_course_body">
+                                <div class="kalamun-catalogue_heading">
+                                    <h3><?= $course_title; ?></h3>
                                 </div>
-                                <div class="kalamun-catalogue_course_body">
-                                    <div class="kalamun-catalogue_heading">
-                                        <h3><?= $title; ?></h3>
-                                    </div>
-                                    <div class="kalamun-catalogue_course_meta">
-                                        <p class="kalamun-catalogue_title"><?= $title; ?></p>
+                                <div class="kalamun-catalogue_course_meta">
+                                    <p class="kalamun-catalogue_title"><?= $course_title; ?></p>
+                                    <?php
+                                    if (!empty($course_description)) {
+                                        ?><p><?= $course_description; ?></p><?php
+                                    }
+                                    ?>
+                                    <div class="kalamun-catalogue_course_progress">
                                         <?php
-                                        if (!empty($description)) {
-                                            ?><p><?= $description; ?></p><?php
+                                        if (!empty($typical_learning_time)) {
+                                            ?>
+                                            <div class="kalamun-catalogue_course_progress_line learning-time">
+                                                <?php
+                                                $time = [
+                                                    "h" => floor($typical_learning_time / 3600),
+                                                    "m" => floor($typical_learning_time / 60) % 60,
+                                                ];
+                                                echo '<h6>' . $this->plugin->txt('course_estimated_learning_time') . '</h6>';
+                                                echo '<span><span class="icon-picto_timer"></span></span>';
+                                                echo '<div>';
+                                                    if ($time["h"] > 0) echo $time["h"] . ' ' . $this->plugin->txt('hours') . '<br>';
+                                                    if ($time["m"] > 0) echo $time["m"] . ' ' . $this->plugin->txt('minutes');
+                                                echo '</div>';
+                                                ?>
+                                            </div>
+                                            <?php
                                         }
                                         ?>
-                                        <div class="kalamun-catalogue_course_progress">
-                                            <?php
-                                            if (!empty($typical_learning_time)) {
-                                                ?>
-                                                <div class="kalamun-catalogue_course_progress_line learning-time">
-                                                    <?php
-                                                    $time_spent = explode(":", gmdate("H:i", $typical_learning_time));
-                                                    echo '<h6>' . $this->plugin->txt('course_estimated_learning_time') . '</h6>';
-                                                    echo '<span><span class="icon-picto_timer"></span></span>';
-                                                    echo '<div>';
-                                                        if ($time_spent[0] > 0) echo $time_spent[0] . ' hours <br>';
-                                                        if ($time_spent[1] > 0) echo $time_spent[1] . ' minutes ';
-                                                    echo '</div>';
-                                                    ?>
-                                                </div>
-                                                <?php
-                                            }
-                                            ?>
-                                        </div>
-                                        <div class="kalamun-catalogue_course_cta">
-                                            <a href="<?= $permalink; ?>"><button><?= $this->plugin->txt($lp['spent_seconds'] > 60 ? 'continue' : 'start'); ?> <span class="icon-right"></span></button></a>
-                                        </div>
+                                    </div>
+                                    <div class="kalamun-catalogue_course_cta">
+                                        <a href="<?= $permalink; ?>"><button type="button"><?= $this->plugin->txt($course['spent_seconds'] > 60 ? 'continue' : 'start'); ?> <span class="icon-right"></span></button></a>
                                     </div>
                                 </div>
                             </div>
-                            <?php
-                        }
-                        ?>
                         </div>
-                    </div>
+                        <?php
+                    }
+                    ?>
+                </div>
             </div>
-            </div>
-            <?php
+        </div>
+        <?php
+        return ob_get_clean();
+    }
+
+    /**
+     * The chosen courses that are online and visible to the user, in the order of the form,
+     * with a few grouped queries for all of them.
+     * @return array<int, array{title: string, description: string, permalink: string, tile_image: string, typical_learning_time: int, spent_seconds: int}>
+     */
+    protected function getCatalogueCourses(array $a_properties): array
+    {
+        global $DIC;
+        $db = $this->db;
+        $access = $DIC->access();
+        $uid = (int) $this->user->getId();
+
+        $obj_ids = [];
+        for ($i = 0; $i < self::COURSE_SLOTS; $i++) {
+            $obj_id = (int) ($a_properties['course_id_' . $i] ?? 0);
+            if ($obj_id > 0 && !in_array($obj_id, $obj_ids, true)) {
+                $obj_ids[] = $obj_id;
+            }
+        }
+        if (!$obj_ids) {
+            return [];
         }
 
-        $html = ob_get_clean();
-        return $html;
+        // object data and last reference of the online courses (as array_pop(ilObject::_getAllReferences()))
+        $rows = [];
+        $res = $db->query(
+            "SELECT o.obj_id, o.title, o.description, MAX(r.ref_id) ref_id FROM object_data o"
+            . " JOIN object_reference r ON r.obj_id = o.obj_id"
+            . " WHERE o.type = 'crs' AND o.offline = 0 AND r.deleted IS NULL AND " . $db->in('o.obj_id', $obj_ids, false, 'integer')
+            . " GROUP BY o.obj_id, o.title, o.description"
+        );
+        while ($row = $db->fetchAssoc($res)) {
+            $rows[(int) $row['obj_id']] = $row;
+        }
+        if (!$rows) {
+            return [];
+        }
+
+        $ref_ids = array_map(fn($row) => (int) $row['ref_id'], $rows);
+        try {
+            $DIC->repositoryTree()->preloadDeleted($ref_ids);
+            $DIC->repositoryTree()->preloadDepthParent($ref_ids);
+            $DIC['ilObjDataCache']->preloadReferenceCache($ref_ids);
+            $DIC->rbac()->system()->preloadRbacPaCache($ref_ids, $uid);
+            ilObjectActivation::preloadData($ref_ids);
+            ilConditionHandler::preloadPersistedConditionsForTargetRecords('crs', array_keys($rows));        } catch (\Throwable $e) {
+            // only an optimisation: the access checks work without it
+            error_log('[Catalogue] preload failed: ' . $e->getMessage());
+        }
+
+        // time spent by the user in each course (as ilLearningProgress::_getProgress()), in one query
+        $spent = [];
+        $res = $db->query(
+            "SELECT obj_id, SUM(spent_seconds) spent FROM read_event WHERE usr_id = " . $db->quote($uid, 'integer')
+            . " AND " . $db->in('obj_id', array_keys($rows), false, 'integer') . " GROUP BY obj_id"
+        );
+        while ($row = $db->fetchAssoc($res)) {
+            $spent[(int) $row['obj_id']] = (int) $row['spent'];
+        }
+
+        $has_tabs = class_exists('dciSkin_tabs');
+        $courses = [];
+        foreach ($obj_ids as $obj_id) {
+            if (!isset($rows[$obj_id])) {
+                continue;
+            }
+            $ref_id = (int) $rows[$obj_id]['ref_id'];
+            if (!$access->checkAccess('visible', '', $ref_id)) {
+                continue;
+            }
+
+            $this->ctrl->setParameterByClass("ilrepositorygui", "ref_id", $ref_id);
+            $permalink = $this->ctrl->getLinkTargetByClass("ilrepositorygui", "view");
+
+            // first page of the DCI course menu not completed yet (empty when the user cannot read the course)
+            if ($has_tabs) {
+                foreach (dciSkin_tabs::getCourseTabs($ref_id) as $page) {
+                    if (empty($page['completed']) && !empty($page['permalink'])) {
+                        $permalink = $page['permalink'];
+                        break;
+                    }
+                }
+            }
+
+            $obj_properties = \ILIAS\ILIASObject\LocalDIC::dic()['properties.aggregator']->getFor($obj_id, 'crs');
+
+            $courses[] = [
+                'title' => (string) $rows[$obj_id]['title'],
+                'description' => (string) $rows[$obj_id]['description'],
+                'permalink' => $permalink,
+                'tile_image' => $obj_properties->getPropertyTileImage()->getTileImage(),
+                // ILIAS 11: ilMDEducational was removed, read the LOM typical learning time through the Metadata service
+                'typical_learning_time' => ilLPStatus::_getTypicalLearningTime('crs', $obj_id),
+                'spent_seconds' => $spent[$obj_id] ?? 0,
+            ];
+        }
+        $this->ctrl->clearParameterByClass("ilrepositorygui", "ref_id");
+
+        // the tile image resources of all the courses in one go, instead of one lookup per image
+        $rids = array_values(array_filter(array_map(fn($course) => (string) $course['tile_image']?->getRid(), $courses)));
+        if ($rids) {
+            try {
+                $DIC->resourceStorage()->preload($rids);
+            } catch (\Throwable $e) {
+                // only an optimisation
+                error_log('[Catalogue] resource preload failed: ' . $e->getMessage());
+            }
+        }
+        foreach ($courses as $i => $course) {
+            $courses[$i]['tile_image'] = $this->getHighResTileImageUrl($course['tile_image']);
+        }
+
+        return $courses;
+    }
+
+    /**
+     * getSrcUrlForLegacyForm() always returns the smallest generated flavour
+     * (xs, 120px), so fetch the flavour URLs directly and take a larger one
+     */
+    private function getHighResTileImageUrl(
+        ?\ILIAS\ILIASObject\Properties\CoreProperties\TileImage\TileImage $tile_image
+    ): string {
+        if ($tile_image === null) {
+            return '';
+        }
+
+        $rid = $tile_image->getRid();
+        if (!empty($rid)) {
+            global $DIC;
+            $resource_storage = $DIC->resourceStorage();
+            $resource = $resource_storage->manage()->find($rid);
+            if ($resource !== null) {
+                $flavour_definition = new \ILIAS\ILIASObject\Properties\CoreProperties\TileImage\FlavourDefinition();
+                $flavour = $resource_storage->flavours()->get($resource, $flavour_definition);
+                $urls = $resource_storage->consume()->flavourUrls($flavour)->getURLsAsArray(false);
+                // 0 = 1920px, 1 = 960px, 2 = 480px ...
+                if (!empty($urls[1])) {
+                    return $urls[1];
+                }
+            }
+            return $tile_image->getSrcUrlForLegacyForm();
+        }
+
+        return '';
     }
 }

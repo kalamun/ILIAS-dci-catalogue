@@ -1,6 +1,6 @@
-cmd_insert#:#Insérer la Training Dashboard
+cmd_insert#:#Insérer le Catalogue
 content_plugin_version#:#Contenu modifié pour la dernière fois avec la version
-edit_input_field#:#Modifier la Training Dashboard
+edit_input_field#:#Modifier le Catalogue
 learn_more#:#En savoir plus
 completed#:#Terminé
 time_spent#:#Temps passé
@@ -10,3 +10,7 @@ minutes#:#minutes
 continue#:#En cours
 start#:#Démarrer
 not_started_yet#:#Non démarré
+title#:#Titre
+description#:#Description
+role#:#Rôle
+course#:#Cours
